@@ -13,7 +13,7 @@ verifica finale:
 
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Cartella del pacchetto: la provenienza delle esecuzioni (RunReport) misura
 # il codice da qui. Installato con pip, e' la cartella in site-packages.
