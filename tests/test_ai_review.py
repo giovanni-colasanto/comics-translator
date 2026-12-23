@@ -1,4 +1,5 @@
 import json
+import json
 import shutil
 import subprocess
 import tempfile
@@ -46,15 +47,54 @@ class CommandBuilderTest(unittest.TestCase):
         self.assertLess(cmd.index("-"), cmd.index("--image"))
         self.assertEqual(cmd[-1], str(images[-1]))
 
-    def test_claude_command_keeps_existing_headless_contract(self):
+    def test_claude_parte_senza_connettori_ne_strumenti(self):
         cmd = ai_review._build_command(
-            "claude", "claude", "traduci", "haiku", Path("revisione"), []
+            "claude", "claude", "traduci", "haiku", Path("revisione"), [], diretto=True
         )
 
-        self.assertEqual(cmd[:3], ["claude", "-p", "traduci"])
+        self.assertEqual(cmd[:2], ["claude", "-p"])
+        self.assertNotIn("traduci", cmd)
         self.assertEqual(cmd[cmd.index("--model") + 1], "haiku")
-        self.assertIn("stream-json", cmd)
-        self.assertIn("acceptEdits", cmd)
+        self.assertEqual(cmd[cmd.index("--input-format") + 1], "stream-json")
+        # Ognuno di questi toglie una parte dei 160.000 token fissi.
+        for opzione in ("--system-prompt", "--tools=", "--strict-mcp-config",
+                        "--setting-sources=", "--disable-slash-commands"):
+            self.assertIn(opzione, cmd)
+
+    def test_claude_con_strumenti_resta_senza_connettori(self):
+        cmd = ai_review._build_command(
+            "claude", "claude", "controlla", "sonnet", Path("revisione"), [])
+        self.assertNotIn("controlla", cmd)
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Write,Glob")
+        for opzione in ("acceptEdits", "--strict-mcp-config", "--setting-sources=",
+                        "--disable-slash-commands"):
+            self.assertIn(opzione, cmd)
+
+    def test_messaggio_claude_porta_immagini_dati_e_istruzioni(self):
+        with tempfile.TemporaryDirectory() as cartella:
+            base = Path(cartella)
+            (base / "pagine").mkdir()
+            (base / "pagine/p01.png").write_bytes(b"png")
+            (base / "piano.json").write_text('{\n  "a": "è"\n}', encoding="utf-8")
+            riga = ai_review._messaggio_claude(
+                "traduci", base, [base / "pagine/p01.png"], base / "piano.json")
+        self.assertEqual(riga.count("\n"), 1)
+        parti = json.loads(riga)["message"]["content"]
+        self.assertEqual([p["type"] for p in parti], ["text", "image", "text", "text"])
+        self.assertIn("pagine/p01.png", parti[0]["text"])
+        self.assertIn('{"a":"è"}', parti[2]["text"])
+        self.assertTrue(parti[3]["text"].startswith("traduci"))
+
+    def test_risposta_claude_finisce_sul_disco_senza_contorno(self):
+        def esito(testo, errore=False):
+            return ai_review._Esito(0, json.dumps(
+                {"type": "result", "is_error": errore, "result": testo}), "")
+        with tempfile.TemporaryDirectory() as cartella:
+            uscita = Path(cartella) / "r.json"
+            ai_review._scrivi_risposta(esito("x", errore=True), uscita)
+            self.assertFalse(uscita.exists())
+            ai_review._scrivi_risposta(esito('Ecco:\n```json\n{"a": 1}\n```'), uscita)
+            self.assertEqual(json.loads(uscita.read_text(encoding="utf-8")), {"a": 1})
 
     def test_glm_command_keeps_flags_but_prompt_travels_on_stdin(self):
         cmd = ai_review._build_command(
@@ -308,7 +348,8 @@ class ClaudeSoloSuAnthropicTest(unittest.TestCase):
     def test_claude_non_eredita_le_anthropic_della_sessione(self):
         with patch.dict(ai_review.os.environ, self.SESSIONE_ZAI, clear=True):
             env = ai_review._env_per_provider("claude")
-        self.assertFalse(any(k.startswith(("ANTHROPIC", "CLAUDE")) for k in env))
+        self.assertEqual({k for k in env if k.startswith(("ANTHROPIC", "CLAUDE"))},
+                         {"CLAUDE_CODE_MAX_OUTPUT_TOKENS"})
         self.assertEqual(env["PATH"], "/bin")
 
     def test_glm_tiene_le_anthropic(self):

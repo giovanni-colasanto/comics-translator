@@ -640,6 +640,12 @@ def _lobi_della_voce(entry: dict, text: str, page, altri: list) -> list:
     contorno. Un lobo non scrive dove scrive un'altra voce: cresce fino ai
     riquadri degli altri e si ferma.
     """
+    from comics_translator.disegno.rifinitura import _impronta
+    pronti = (entry.get("_render") or {}).get("lobi_rifiniti") or {}
+    # Gia' divisi guardando la tavola; se il testo e' cambiato da allora non valgono.
+    if pronti.get("lobi") and pronti.get("testo") == _impronta((entry.get("testo") or "").strip()) \
+            and not entry.get("unisci_con"):
+        return pronti["lobi"]
     from comics_translator.disegno import lobi as lobi_mod
 
     render = entry.get("_render") or {}
@@ -694,6 +700,8 @@ def rebuild_page(entries: list, Block, ImageJob, *, page=None) -> tuple:
                 lobi=_lobi_della_voce(
                     entry, text, page,
                     [b for i, b in riquadri.items() if i != entry["id"] and b and len(b) == 4]),
+                enfasi=list(entry.get("enfasi") or []),
+                toppa=list(render.get("toppa") or []),
             )
             jobs.append(job)
         else:

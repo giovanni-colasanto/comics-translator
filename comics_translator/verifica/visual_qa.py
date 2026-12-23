@@ -15,11 +15,12 @@ import copy
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 
 from comics_translator.traduzione import ai_review
+from comics_translator.traduzione import cassette
 from comics_translator import manifesto_lotti
 from comics_translator import pipeline_status as status
 from comics_translator.verifica.qa_corrections import apply_corrections
@@ -43,6 +44,8 @@ Confronta attentamente ogni coppia. Cerca:
 - inglese residuo dentro balloon che dovevano essere tradotti;
 - balloon svuotati, testo duplicato, troncato, sovrapposto o fuori area;
 - testo troppo piccolo per essere leggibile;
+- rettangoli bianchi o colorati che escono dal contorno del balloon, contorno
+  o coda del balloon cancellati, testo sopra il bordo, pezzi di lettere inglesi;
 - scritte parte del disegno che sono state coperte senza poter essere riprodotte.
 
 Non correggere differenze puramente stilistiche e non inventare contenuto. Usa
@@ -73,13 +76,24 @@ Scrivi esclusivamente `%(out)s`, in JSON valido con questa struttura:
   },
   "replace": {
     "id-blocco": [{"old": "frammento esatto", "new": "correzione"}]
-  }
+  },
+  "difetti": [
+    {"pagina": 3, "id": "id-blocco", "tipo": "rettangolo", "nota": "dove e cosa si vede"}
+  ]
 }
+
+`difetti` elenca i problemi di RESA che il testo non puo' correggere, guardando
+ogni balloon della pagina tradotta contro l'originale. `tipo` e' uno fra
+`rettangolo` (copertura fuori dal contorno), `bordo` (testo sopra o oltre il
+bordo), `piccolo`, `inglese` (lettere inglesi rimaste), `vuoto`, `arte` (disegno
+coperto). `id` e' null se il punto non appartiene a un blocco del piano. Lista
+vuota se la resa e' pulita: segnala solo quello che vedi davvero.
 
 In `set` includi soltanto i campi che devono cambiare. Usa `replace` solo se
 `old` compare esattamente una volta nel testo del blocco. Non inventare id e
 non modificare coordinate o `_render`. Per un balloon corretto non scrivere
-nulla. Se non trovi difetti, scrivi `{\"set\": {}, \"replace\": {}}`.
+nulla. Scrivi SEMPRE il file, anche se non trovi niente:
+`{\"set\": {}, \"replace\": {}, \"difetti\": []}`.
 """
 
 
@@ -149,14 +163,36 @@ def _load_spec(path: Path) -> dict:
     if not path.is_file():
         raise ValueError("file di correzione non prodotto")
     try:
-        spec = json.loads(path.read_text(encoding="utf-8"))
+        spec = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         raise ValueError("JSON di correzione non valido: %s" % exc) from exc
     if not isinstance(spec, dict):
         raise ValueError("la correzione deve essere un oggetto JSON")
-    if set(spec) != {"set", "replace"}:
+    if set(spec) - {"difetti"} != {"set", "replace"}:
         raise ValueError("chiavi non ammesse o mancanti: richiesti set e replace")
     return spec
+
+
+TIPI_DIFETTO = ("rettangolo", "bordo", "piccolo", "inglese", "vuoto", "arte")
+
+# Nuovi tentativi per un lotto di QA fallito: 25 dei 38 falliti sugli albi chiusi
+# erano "file non prodotto", cioe' due pagine mai controllate da nessuno.
+RITENTA_QA = 1
+
+
+def leggi_difetti(spec, pagine, ids) -> list[dict]:
+    """Le segnalazioni di resa ben formate. Sono un indizio per chi rilegge:
+    una voce storta si scarta e non fa cadere le correzioni del lotto."""
+    grezzi = spec.pop("difetti", None)
+    buoni = []
+    for voce in grezzi if isinstance(grezzi, list) else []:
+        if not isinstance(voce, dict) or voce.get("tipo") not in TIPI_DIFETTO \
+                or voce.get("pagina") not in pagine:
+            continue
+        buoni.append({"pagina": voce["pagina"], "tipo": voce["tipo"],
+                      "id": voce.get("id") if voce.get("id") in ids else None,
+                      "nota": str(voce.get("nota") or "")[:300]})
+    return buoni
 
 
 @dataclass(frozen=True)
@@ -168,6 +204,8 @@ class ReviewResult:
     outcome: status.PhaseResult | None = None
     #: lotti ripresi dal disco invece di essere richiesti di nuovo al modello.
     reused: int = 0
+    #: problemi di resa visti sulla tavola: [{pagina, id, tipo, nota}].
+    difetti: list = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -331,6 +369,8 @@ def review_rendered(
     timeout: int = 1800,
     batch: int = 2,
     riprendi: bool = False,
+    scheda=None,
+    ritenta: int = RITENTA_QA,
 ) -> ReviewResult:
     """Distingue esplicitamente QA completato e lotti non validati.
 
@@ -348,6 +388,7 @@ def review_rendered(
     batches = make_batches(plan, pages, batch)
     current = copy.deepcopy(plan)
     total_changes = 0
+    difetti = []
     validated_batches = 0
     reused = 0
     # Solo con `riprendi`: senza, una cartella rimasta da una prova precedente
@@ -388,7 +429,7 @@ def review_rendered(
             "rendered": ", ".join("`%s`" % p.relative_to(workdir) for p in rendered),
             "plan": plan_name,
             "out": out_name,
-        }
+        } + ai_review.leggi_scheda(scheda)
         print(
             "\n  [QA %d/%d] pagine %s"
             % (number, len(batches), ", ".join(str(pno + 1) for pno in page_numbers))
@@ -408,10 +449,26 @@ def review_rendered(
                 workdir, label, manifesto_lotti.TIPO_QA_VISUALE,
                 stato=manifesto_lotti.TENTATIVO, numero=number, impronta=impronta,
                 risposta=out_name, pagine=[pno + 1 for pno in page_numbers])
-            proc = ai_review.run_agent(
-                session, prompt, workdir, originals + rendered, timeout,
-                output_path=out_path,
-            )
+            for tentativo in range(1 + (0 if cassette.attivo() else max(0, ritenta))):
+                if tentativo:
+                    print("  nuovo tentativo del QA %d: %s" % (number, guasto))
+                    status.event("qa_batch_retry", batch=number, reason=guasto)
+                    if out_path.exists():
+                        out_path.unlink()
+                proc = ai_review.run_agent(
+                    session, prompt, workdir, originals + rendered, timeout,
+                    output_path=out_path,
+                )
+                # Si ripete solo cio' che non si legge: una correzione leggibile
+                # ma sbagliata la recupera per blocco la validazione qui sotto.
+                guasto = ai_review.agent_failure(proc)
+                if not guasto:
+                    try:
+                        _load_spec(out_path)
+                    except (ValueError, OSError) as exc:
+                        guasto = str(exc)
+                if not guasto:
+                    break
         try:
             # `riuso`, non `proc is None`: run_agent torna None anche in timeout,
             # e quello e' il caso che agent_failure deve poter dichiarare perso.
@@ -420,6 +477,7 @@ def review_rendered(
                 raise ValueError(error)
             spec = _load_spec(out_path)
             allowed_ids = {block["id"] for page in page_batch for block in page.get("blocchi", [])}
+            trovati = leggi_difetti(spec, [p + 1 for p in page_numbers], allowed_ids)
             spec, nomi = filtra_nomi_alterati(current, spec)
             if nomi:
                 outcome.repairs.extend(nomi)
@@ -455,6 +513,7 @@ def review_rendered(
             risposta=out_name, risposta_sha256=status.sha256(out_path),
             pagine=[pno + 1 for pno in page_numbers], interventi=changes)
         total_changes += changes
+        difetti.extend(trovati)
         validated_batches += 1
         outcome.completed += 1
         outcome.pages.extend(pno + 1 for pno in page_numbers)
@@ -470,4 +529,4 @@ def review_rendered(
         status.event("qa_resumed", reused=reused, batches=len(batches))
     status.finish_phase(outcome)
     return ReviewResult(current, total_changes, validated_batches, len(batches),
-                        outcome, reused)
+                        outcome, reused, difetti)

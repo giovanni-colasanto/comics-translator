@@ -74,7 +74,7 @@ class GuastiDelLottoTest(unittest.TestCase):
 
     def test_errore_cli_su_un_lotto_non_perde_i_lotti_riusciti(self):
         """Il caso reale del 1 settembre, ridotto a un lotto solo."""
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             if "lotto02" in output_path.name:
                 # la CLI e' partita ed e' morta: nessun file prodotto
                 return SimpleNamespace(returncode=1, stdout="", stderr="os error 3")
@@ -91,7 +91,7 @@ class GuastiDelLottoTest(unittest.TestCase):
 
     def test_output_troncato_non_viene_applicato_a_meta(self):
         """JSON incompleto: si scarta il lotto, non si applica quel che si e' letto."""
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             if "lotto01" in output_path.name:
                 output_path.write_text('{"pagine": [{"numero": 1, "blocc',
                                        encoding="utf-8")
@@ -112,7 +112,7 @@ class GuastiDelLottoTest(unittest.TestCase):
         recuperano uno per uno: prima cadeva tutto il lotto, e la battuta buona
         tornava in inglese fino al `.finale`. L'esito resta incompleto.
         """
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             if "lotto01" in output_path.name:
                 output_path.write_text(json.dumps({"pagine": [
                     {"numero": 1, "blocchi": [

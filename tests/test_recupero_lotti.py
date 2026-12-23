@@ -67,7 +67,7 @@ class RecuperoTest(unittest.TestCase):
 
     def test_un_blocco_dimenticato_non_trascina_il_vicino(self):
         """Il caso di imperial-exiles, lotto 13: 17 blocchi buoni su 18."""
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             if "lotto01" in output_path.name:
                 scrivi(output_path, [{"id": "p1-a", "testo": "Aspetta!", "salta": False}])
                 return ok()
@@ -85,7 +85,7 @@ class RecuperoTest(unittest.TestCase):
         self.assertEqual(manifesto["lotto01"]["recupero_per_blocco"]["persi"], ["p1-b"])
 
     def test_un_blocco_con_escape_letterale_si_perde_da_solo(self):
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             if "lotto01" in output_path.name:
                 scrivi(output_path, [{"id": "p1-a", "testo": "Aspetta!", "salta": False},
                                      {"id": "p1-b", "testo": "No!\\nNo!", "salta": False}])
@@ -98,7 +98,7 @@ class RecuperoTest(unittest.TestCase):
         self.assertNotIn("p1-b", esito.outcome.ids)
 
     def test_una_risposta_senza_nessun_blocco_valido_resta_un_lotto_fallito(self):
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             if "lotto01" in output_path.name:
                 scrivi(output_path, [{"id": "p1-a", "testo": "", "salta": False}])
                 return ok()
@@ -113,7 +113,7 @@ class RecuperoTest(unittest.TestCase):
         protetto = piano()
         protetto["pagine"][0]["blocchi"][1]["salta"] = True
 
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             if "lotto01" in output_path.name:
                 scrivi(output_path, [{"id": "p1-b", "testo": "No!", "salta": False}])
                 return ok()
@@ -136,7 +136,7 @@ class NuovoTentativoTest(unittest.TestCase):
     def test_un_lotto_con_la_cli_fallita_viene_ritentato(self):
         tentativi = {"lotto01": 0}
 
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             if "lotto01" in output_path.name:
                 tentativi["lotto01"] += 1
                 if tentativi["lotto01"] == 1:
@@ -152,7 +152,7 @@ class NuovoTentativoTest(unittest.TestCase):
         risposta_parziale = [{"id": "p1-a", "testo": "Aspetta!", "salta": False}]
         tentativi = {"n": 0}
 
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             if "lotto01" not in output_path.name:
                 return buona(workdir, output_path)
             tentativi["n"] += 1
@@ -189,7 +189,7 @@ class NaturaTest(unittest.TestCase):
     esegui = RecuperoTest.esegui
 
     def test_la_natura_si_registra_accanto_al_blocco(self):
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             return buona(workdir, output_path, natura="dialogo")
 
         esito, fuso, _, _, _, _ = self.esegui(agente)
@@ -198,7 +198,7 @@ class NaturaTest(unittest.TestCase):
         self.assertEqual(blocchi["p1-a"]["natura"], "dialogo")
 
     def test_una_natura_sconosciuta_si_ignora_senza_perdere_il_lotto(self):
-        def agente(_s, _p, workdir, _i, _t, output_path=None):
+        def agente(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             return buona(workdir, output_path, natura="balloon")
 
         esito, fuso, testi, _, _, _ = self.esegui(agente)

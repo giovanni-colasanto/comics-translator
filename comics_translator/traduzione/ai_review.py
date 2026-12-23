@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+import base64
 import hashlib
 
 from comics_translator import manifesto_lotti
@@ -152,7 +153,11 @@ guardando solo i pixel:
   programma divide il testo fra i balloon contando le frasi: non unire in una
   frase sola battute che stanno in balloon diversi;
 - `corpo: <numero>` per forzare il corpo del carattere, se serve;
-- `allinea: "centro"` o `"sinistra"`.
+- `allinea: "centro"` o `"sinistra"`;
+- `enfasi: ["parola", ...]` con le parole ITALIANE del tuo `testo`, copiate
+  uguali, che corrispondono a quelle scritte in grassetto o corsivo piu' marcato
+  nel balloon originale ("DOES SHE LOOK SOMEHOW... *DRY*" -> `["secca"]`).
+  `[]` se il balloon non ne ha. Non metterci mai tutta la battuta.
 
 Se l'OCR ha letto male un frammento, ricostruiscilo guardando l'immagine: il
 balloon e' li', e lo leggi meglio dell'OCR. Se una parola resta davvero
@@ -162,7 +167,7 @@ battuta lasciata in inglese.
 
 Scrivi `%(out)s` con la STESSA struttura di `piano.json`, ma includendo per ogni
 blocco solo i campi: `id`, `testo`, `salta`, `unisci_con`, `corpo`, `allinea`,
-`natura`. Includi TUTTI i blocchi del piano, nessuno escluso.
+`natura`, `enfasi`. Includi TUTTI i blocchi del piano, nessuno escluso.
 Il campo `testo` deve essere sempre una stringa non vuota, anche con `salta: true`.
 Per un blocco lasciato originale, copia `originale` in `testo`: non usare "" o null.
 Non copiare `_render`, non inventare blocchi, non cambiare gli `id`.
@@ -179,7 +184,34 @@ NATURE = ("dialogo", "didascalia", "grafica", "rumore")
 # Campi che il modello puo' restituire per un blocco. `natura` non e' un campo
 # EDITABLE del piano: non cambia cosa si disegna, lo si registra accanto.
 CAMPI_RISPOSTA = frozenset({"id", "testo", "salta", "unisci_con", "corpo", "allinea",
-                            "natura"})
+                            "natura", "enfasi"})
+
+
+def leggi_scheda(percorso) -> str:
+    """Il paragrafo del prompt con la scheda della serie, o "" se non c'e'.
+
+    Ogni lotto vede due pagine: senza la scheda il modello non sa se chi parla
+    e' una donna, chi si da' del Lei e come si e' tradotto un nome nel numero
+    prima. Erano gli errori di testo piu' frequenti sugli albi chiusi a mano.
+    """
+    if not percorso:
+        return ""
+    testo = Path(percorso).read_text(encoding="utf-8-sig").strip()
+    if not testo:
+        return ""
+    return ("\n\nSCHEDA DELLA SERIE (vale per tutto l'albo: genere dei personaggi, tu/voi/Lei "
+            "e termini fissi vanno rispettati; dove la tavola la contraddice, vince la "
+            "tavola):\n<scheda>\n%s\n</scheda>\n" % testo)
+
+
+def filtra_enfasi(valore, testo) -> list:
+    """I passaggi in enfasi che compaiono davvero nel testo; il resto si scarta."""
+    if not isinstance(valore, list) or not isinstance(testo, str):
+        return []
+    basso = testo.casefold()
+    return [v.strip() for v in valore
+            if isinstance(v, str) and v.strip() and v.strip().casefold() in basso]
+
 
 # Il motivo di una protezione, detto al modello con una parola. Senza, un blocco
 # con `salta: true` e' indistinguibile da un'onomatopea gia' riconosciuta, e il
@@ -349,14 +381,25 @@ def run_agent(
     images: list[Path],
     timeout: int,
     output_path: Path | None = None,
+    dati: Path | None = None,
 ):
-    """Esegue un turno AI, aspettando il ripristino dei crediti se necessario."""
+    """Esegue un turno AI, aspettando il ripristino dei crediti se necessario.
+
+    `dati` e' il JSON del lotto. Con `claude`, se c'e', viaggia nel messaggio
+    insieme alle immagini e la risposta la scrive il programma, in un passaggio
+    solo: cosi' traduce. Il QA e la riparazione non lo passano e restano con gli
+    strumenti: aprendo le tavole una alla volta segnalano piu' difetti di resa
+    (10 contro 4-9 sugli stessi quattro lotti, 23 dicembre 2026).
+    """
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     if cassette.attivo() and not cassette.in_registrazione():
         return _riproduci_agent(session, prompt_sha, images, timeout, output_path)
+    diretto = session.ai == "claude" and output_path is not None and dati is not None
     cmd = _build_command(
         session.ai, session.cli, prompt, session.model, workdir, images,
+        **({"diretto": True} if diretto else {}),
     )
+    stdin_text = _messaggio_claude(prompt, workdir, images, dati) if diretto else prompt
     while True:
         if output_path and output_path.exists():
             output_path.unlink()
@@ -367,9 +410,11 @@ def run_agent(
         try:
             proc = _esegui_cli(
                 cmd, workdir, timeout,
-                stdin_text=prompt if session.ai in ("codex", "glm") else None,
+                stdin_text=stdin_text,
                 ai=session.ai,
             )
+            if diretto:
+                _scrivi_risposta(proc, output_path)
         except subprocess.TimeoutExpired:
             status.event("agent_finished", status="timeout", elapsed_s=status.clock() - started)
             if cassette.in_registrazione():
@@ -438,7 +483,68 @@ def export_pages(doc, pages, workdir: Path, max_edge: int = MAX_EDGE) -> list:
     return written
 
 
-def _build_command(ai, cli, prompt, model, workdir, images):
+# Senza questo la CLI carica connettori, skill e istruzioni di tutto il PC:
+# 160.000 token a ogni passaggio, per 3-6 passaggi a lotto (misurato il 23
+# dicembre 2026: 19 milioni di token riletti per un albo di 31 pagine). Con la
+# chiamata pulita sono meno di 8.000 e il passaggio e' uno solo.
+SISTEMA_CLAUDE = ("Lavori su tavole a fumetti con le istruzioni del messaggio. "
+                  "Immagini e dati sono allegati: non hai strumenti ne' file.")
+
+CONSEGNA_CLAUDE = """
+
+CONSEGNA: i file nominati sopra sono allegati a questo messaggio, ognuno preceduto
+dal suo nome. Non hai strumenti: dove le istruzioni dicono di leggere un file,
+guarda l'allegato; dove dicono di scrivere il file di risposta, rispondi con il
+suo contenuto. La risposta e' soltanto il JSON, senza commenti e senza ```."""
+
+
+def _messaggio_claude(prompt, workdir, images, dati=None) -> str:
+    """Il lotto in un messaggio solo: immagini, dati e istruzioni."""
+    workdir = Path(workdir).resolve()
+
+    def nome(percorso):
+        percorso = Path(percorso).resolve()
+        try:
+            return percorso.relative_to(workdir).as_posix()
+        except ValueError:
+            return percorso.name
+
+    parti = []
+    for image in images:
+        parti.append({"type": "text", "text": "Allegato `%s`:" % nome(image)})
+        parti.append({"type": "image", "source": {
+            "type": "base64", "media_type": "image/png",
+            "data": base64.b64encode(Path(image).read_bytes()).decode("ascii")}})
+    if dati is not None:
+        # Gli spazi dell'indentazione sono token che non dicono niente.
+        contenuto = json.dumps(json.loads(Path(dati).read_text(encoding="utf-8-sig")),
+                               ensure_ascii=False, separators=(",", ":"))
+        parti.append({"type": "text", "text": "Allegato `%s`:\n%s" % (nome(dati), contenuto)})
+    parti.append({"type": "text", "text": prompt + CONSEGNA_CLAUDE})
+    return json.dumps({"type": "user", "message": {"role": "user", "content": parti}},
+                      ensure_ascii=False) + "\n"
+
+
+def _scrivi_risposta(proc, output_path) -> None:
+    """Mette sul disco il JSON della risposta. Se non si legge resta com'e':
+    lo scarta la validazione del lotto, che poi ritenta."""
+    testo = ""
+    for riga in (proc.stdout or "").splitlines():
+        try:
+            evento = json.loads(riga)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(evento, dict) and evento.get("type") == "result" \
+                and not evento.get("is_error"):
+            testo = str(evento.get("result") or "")
+    inizio, fine = testo.find("{"), testo.rfind("}")
+    if 0 <= inizio < fine:
+        testo = testo[inizio:fine + 1]
+    if testo.strip():
+        status.scrivi_atomico(Path(output_path), testo)
+
+
+def _build_command(ai, cli, prompt, model, workdir, images, diretto=False):
     """Costruisce una chiamata headless equivalente per le CLI.
 
     La CLI `glm` e' un fork di Claude Code: parlano lo stesso dialetto di
@@ -460,14 +566,15 @@ def _build_command(ai, cli, prompt, model, workdir, images):
     workdir = Path(workdir).resolve()
     if ai == "claude":
         return [
-            cli, "-p", prompt,
+            cli, "-p",
             "--output-format", "stream-json", "--verbose",
             "--model", model,
-            "--tools", "Read,Write,Glob",
-            "--permission-mode", "acceptEdits",
-            "--add-dir", str(workdir),
+            "--strict-mcp-config", "--setting-sources=", "--disable-slash-commands",
             "--no-session-persistence",
-        ]
+        ] + (["--input-format", "stream-json", "--tools=",
+              "--system-prompt", SISTEMA_CLAUDE] if diretto else
+             ["--tools", "Read,Write,Glob", "--permission-mode", "acceptEdits",
+              "--add-dir", str(workdir)])
 
     if ai == "glm":
         return [
@@ -512,6 +619,7 @@ def review(
     batch: int = 2,
     riprendi: bool = False,
     ritenta: int = RITENTA_LOTTI,
+    scheda=None,
 ) -> TranslationResult:
     """Restituisce il piano rivisto insieme all'esito verificato dei lotti.
 
@@ -565,7 +673,7 @@ def review(
             "src": source, "dst": target, "out": out_name, "piano": piano_lotto,
             "immagini": immagini,
             "bozza": BOZZA_ASSENTE if senza_bozza else BOZZA_PRESENTE,
-        }
+        } + leggi_scheda(scheda)
 
         print("\n  [%d/%d] pagine %s  (%d blocchi)"
               % (numero, len(lotti), ", ".join(str(p["numero"]) for p in lotto),
@@ -605,7 +713,7 @@ def review(
                 proc = run_agent(
                     session, prompt, workdir,
                     [workdir / nome for nome in nomi_immagini], timeout,
-                    output_path=out_path,
+                    output_path=out_path, dati=workdir / piano_lotto,
                 )
             esito = _valuta_lotto(lotto, out_path, "" if riuso else agent_failure(proc))
             if migliore is None or esito[0] > migliore[0]:
@@ -994,7 +1102,7 @@ def validate_review_batch(expected, reviewed):
                 escape in revised["testo"] for escape in ("\\n", "\\r")
             ):
                 raise ValueError("%s: escape letterale" % bid)
-            sets[bid] = {k: v for k, v in revised.items() if k not in ("id", "natura")}
+            sets[bid] = {k: v for k, v in revised.items() if k not in ("id", "natura", "enfasi")}
     # Il lotto rimanda indietro tutti i blocchi: un `salta` invariato e'
     # una conferma, non una decisione dell'operatore.
     corrected, _ = apply_corrections({"pagine": expected}, {"set": sets}, decisioni=False)
@@ -1014,14 +1122,18 @@ def apply_review(plan, reviewed):
     """
     voci = [block for page in reviewed["pagine"] for block in page["blocchi"]]
     result, changes = apply_corrections(plan, {"set": {
-        block["id"]: {k: v for k, v in block.items() if k not in ("id", "natura")}
+        block["id"]: {k: v for k, v in block.items() if k not in ("id", "natura", "enfasi")}
         for block in voci
     }}, decisioni=False)
     nature = {block["id"]: block["natura"] for block in voci if block.get("natura") in NATURE}
+    accenti = {block["id"]: block.get("enfasi") for block in voci}
     for page in result["pagine"]:
         for block in page["blocchi"]:
             if block["id"] in nature:
                 block["natura"] = nature[block["id"]]
+            enfasi = filtra_enfasi(accenti.get(block["id"]), block.get("testo"))
+            if enfasi:
+                block["enfasi"] = enfasi
     return result, changes
 
 
@@ -1194,6 +1306,9 @@ def _env_per_provider(ai):
     if ai != "claude":
         return env
     env = {k: v for k, v in env.items() if not k.startswith("ANTHROPIC_")}
+    # La risposta e' un messaggio solo: il tetto di serie taglierebbe i lotti
+    # piu' fitti (l'intervista di absolute-superman-11 ne ha usati 40.000).
+    env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "64000"
     cartella = os.environ.get(CLAUDE_CONFIG_PIPELINE)
     if cartella:
         env["CLAUDE_CONFIG_DIR"] = cartella

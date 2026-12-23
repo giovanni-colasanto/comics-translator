@@ -288,7 +288,7 @@ class TranslationBatchTest(unittest.TestCase):
                 (root / "piano.rivisto.lotto01.riparato.json").write_text(
                     json.dumps(FIXTURE["response"]), encoding="utf-8")
             calls = iter(zip(results, responses))
-            def fake_agent(*args, output_path=None):
+            def fake_agent(*args, output_path=None, **_altro):
                 result, response = next(calls)
                 if response is not None:
                     output_path.write_text(response, encoding="utf-8")

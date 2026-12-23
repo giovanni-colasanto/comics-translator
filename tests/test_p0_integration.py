@@ -22,7 +22,7 @@ class P0IntegrationTest(unittest.TestCase):
                 page.insert_text((20, 30), "HELLO", fontsize=12)
                 document.save(source)
 
-            def agent(_session, _prompt, workdir, _images, _timeout, output_path=None):
+            def agent(_session, _prompt, workdir, _images, _timeout, output_path=None, **_altro):
                 if output_path.name.startswith("piano.rivisto"):
                     if missing_translation:
                         return None

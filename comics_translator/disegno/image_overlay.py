@@ -1221,13 +1221,38 @@ def entra_il_job(font, text, box_px, scale, fill_poly, base_size, min_size, fit_
                               min_size, fit_fn, inset)[1] is not None
 
 
-def _scrivi_righe(writer, font, inner, size, lines, centered):
+def _nudo(parola) -> str:
+    return "".join(c for c in parola.casefold() if c.isalnum())
+
+
+def parole_in_enfasi(lines, enfasi) -> set:
+    """(riga, parola) da scrivere in corsivo: la prima comparsa di ogni passaggio.
+
+    Il lettering e' gia' tutto in grassetto, quindi l'enfasi dell'originale
+    (grassetto corsivo) si rende col corsivo. Un passaggio che nel testo non c'e'
+    piu' (il QA l'ha riscritto) si ignora.
+    """
+    posti = [(i, j, _nudo(p)) for i, riga in enumerate(lines)
+             for j, p in enumerate(riga.split(" "))]
+    posti = [p for p in posti if p[2]]
+    scelti = set()
+    for passo in enfasi or []:
+        cerca = [n for n in (_nudo(p) for p in str(passo).split()) if n]
+        for k in range(len(posti) - len(cerca) + 1 if cerca else 0):
+            if [p[2] for p in posti[k:k + len(cerca)]] == cerca:
+                scelti.update((i, j) for i, j, _ in posti[k:k + len(cerca)])
+                break
+    return scelti
+
+
+def _scrivi_righe(writer, font, inner, size, lines, centered, corsivo=None, enfasi=()):
     line_h = size * 1.16
     total = len(lines) * line_h
     # blocco centrato verticalmente: nei balloon e' quello che ci si aspetta
     top = inner.y0 + max(0.0, (inner.height - total) / 2)
     asc = min(max(font.ascender, 0.7), 1.0)
     wrote = False
+    scelti = parole_in_enfasi(lines, enfasi) if corsivo is not None else set()
     for i, line in enumerate(lines):
         # nessun taglio: il corpo e' gia' stato ridotto fin dove serviva, e se
         # anche cosi' l'ultima riga sborda dal balloon si scrive lo stesso. Una
@@ -1236,9 +1261,51 @@ def _scrivi_righe(writer, font, inner, size, lines, centered):
         x = inner.x0
         if centered:
             x += max(0.0, (inner.width - font.text_length(line, size)) / 2)
-        writer.append(fitz.Point(x, y), line, font=font, fontsize=size)
         wrote = True
+        if not any(riga == i for riga, _ in scelti):
+            writer.append(fitz.Point(x, y), line, font=font, fontsize=size)
+            continue
+        parole = line.split(" ")
+        tagli = [corsivo if (i, j) in scelti else font for j in range(len(parole))]
+        spazio = font.text_length(" ", size)
+        larghezza = (sum(t.text_length(p, size) for t, p in zip(tagli, parole))
+                     + spazio * (len(parole) - 1))
+        if centered:
+            x = inner.x0 + (inner.width - larghezza) / 2
+        for taglio, parola in zip(tagli, parole):
+            if parola:
+                writer.append(fitz.Point(x, y), parola, font=taglio, fontsize=size)
+            x += taglio.text_length(parola, size) + spazio
     return wrote
+
+
+def _stendi_toppa(page, righe, scale, chiaro) -> bool:
+    """Toglie le lettere stampate sull'arte ricostruendo il disegno sotto."""
+    import cv2
+
+    from comics_translator.disegno.rifinitura import lettere
+
+    margine = 24
+    clip = fitz.Rect((min(b[0] for b in righe) - margine) * scale,
+                     (min(b[1] for b in righe) - margine) * scale,
+                     (max(b[2] for b in righe) + margine) * scale,
+                     (max(b[3] for b in righe) + margine) * scale) & page.rect
+    if clip.is_empty:
+        return False
+    pix = page.get_pixmap(matrix=fitz.Matrix(1 / scale, 1 / scale), clip=clip, alpha=False)
+    rit = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3]
+    maschera = lettere(rit, chiaro, [[b[0] - pix.x, b[1] - pix.y, b[2] - pix.x, b[3] - pix.y]
+                                     for b in righe])
+    if not maschera.any():
+        return False
+    pulito = cv2.inpaint(np.ascontiguousarray(rit), maschera, 5, cv2.INPAINT_TELEA)
+    # Fuori dalle lettere i pixel sono quelli della tavola. Opaca: con la
+    # trasparenza restava un filo scuro lungo il bordo della maschera.
+    ok, png = cv2.imencode(".png", cv2.cvtColor(pulito, cv2.COLOR_RGB2BGR))
+    if not ok:
+        return False
+    page.insert_image(fitz.Rect(pix.irect) * scale, stream=png.tobytes(), overlay=True)
+    return True
 
 
 def draw_group(
@@ -1258,6 +1325,8 @@ def draw_group(
     scrivi: bool = True,
     centered: bool = True,
     lobi: list = None,
+    enfasi: list = None,
+    toppa: list = None,
 ) -> None:
     """Copre l'area con il colore di sfondo e ci scrive sopra la traduzione.
 
@@ -1284,7 +1353,9 @@ def draw_group(
     size, lines = misura
     if riempi:
         profili = [p for p in (fill_poly or []) if len(p) >= 3]
-        if profili:
+        if toppa and _stendi_toppa(page, toppa, scale, light_text):
+            pass
+        elif profili:
             for profilo in profili:
                 forma = page.new_shape()
                 forma.draw_polyline([fitz.Point(p[0] * scale, p[1] * scale)
@@ -1297,13 +1368,24 @@ def draw_group(
         return True
 
     writer = fitz.TextWriter(page.rect)
+    corsivo = fonts.pick(bold=True, italic=True) if enfasi else None
     if per_lobo is not None:
         wrote = False
         for lobo_inner, (lobo_size, lobo_lines) in per_lobo:
-            wrote = _scrivi_righe(writer, font, lobo_inner, lobo_size, lobo_lines, True) or wrote
+            wrote = _scrivi_righe(writer, font, lobo_inner, lobo_size, lobo_lines, True,
+                                  corsivo, enfasi) or wrote
     else:
-        wrote = _scrivi_righe(writer, font, inner, size, lines, centered)
+        wrote = _scrivi_righe(writer, font, inner, size, lines, centered, corsivo, enfasi)
     if wrote:
+        if toppa and per_lobo is None:
+            # Sul disegno non c'e' un fondo uniforme: un bordo tiene leggibile il
+            # titolo, come nell'originale.
+            bordo = fitz.TextWriter(page.rect)
+            passo = max(0.5, 0.07 * size)
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-.7, -.7), (.7, -.7), (-.7, .7), (.7, .7)):
+                _scrivi_righe(bordo, font, inner + (dx * passo, dy * passo, dx * passo, dy * passo),
+                              size, lines, centered, corsivo, enfasi)
+            bordo.write_text(page, color=(0.08, 0.08, 0.12) if light_text else (1, 1, 1))
         writer.write_text(page, color=(1, 1, 1) if light_text else (0, 0, 0))
     return True
 
@@ -1336,6 +1418,10 @@ class ImageJob:
     # Balloon a piu' lobi (`comics_translator.disegno.lobi`): [{box_px, testo, profili}].
     # Vuoto = una battuta sola nel riquadro del blocco, come sempre.
     lobi: list = field(default_factory=list, compare=False)
+    # Passaggi in enfasi nell'originale, da scrivere in corsivo.
+    enfasi: list = field(default_factory=list, compare=False)
+    # Righe (px) stampate sull'arte: si ricostruisce il disegno invece di coprire.
+    toppa: list = field(default_factory=list, compare=False)
 
 
 def _to_sentence_case(text: str) -> str:
