@@ -89,13 +89,20 @@ class VisualSafetyRegressionTest(unittest.TestCase):
         for index in range(1, len(outcomes)):
             plan["pagine"].append({"numero": index + 1, "indice": index, "blocchi": []})
         session = SimpleNamespace(ai="codex", model="gpt-test", cli="codex")
-        calls = iter(enumerate(outcomes, 1))
+        self.chiamate = []
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
             def fake_run(*args, **kwargs):
-                number, code = next(calls)
-                (root / ("correzioni.visuali.lotto%02d.json" % number)).write_text(
+                # Il lotto lo dice il file richiesto: un nuovo tentativo ripete
+                # lo stesso lotto. Una lista da' un esito per ogni tentativo.
+                out = Path(kwargs["output_path"])
+                number = int(out.stem[-2:])
+                self.chiamate.append(number)
+                code = outcomes[number - 1]
+                if isinstance(code, list):
+                    code = code.pop(0)
+                out.write_text(
                     json.dumps({"set": {}, "replace": {}}), encoding="utf-8",
                 )
                 return None if code is None else SimpleNamespace(returncode=code)
@@ -124,6 +131,11 @@ class VisualSafetyRegressionTest(unittest.TestCase):
         result = self._review([0])
         self.assertTrue(result.complete)
         self.assertEqual(result.changes, 0)
+
+    def test_lotto_fallito_recuperato_al_secondo_tentativo(self):
+        result = self._review([[None, 0], 0])
+        self.assertTrue(result.complete)
+        self.assertEqual(self.chiamate, [1, 1, 2])
 
     def test_partial_review_keeps_explicit_counts(self):
         result = self._review([0, None])

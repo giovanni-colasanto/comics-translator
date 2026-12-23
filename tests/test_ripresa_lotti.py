@@ -43,7 +43,7 @@ class _Agente:
         self.chiamate = []
         self.testo = testo
 
-    def __call__(self, _s, _p, workdir, _i, _t, output_path=None):
+    def __call__(self, _s, _p, workdir, _i, _t, output_path=None, **_altro):
         self.chiamate.append(output_path.name)
         lotto = workdir / output_path.name.replace("piano.rivisto.", "piano.")
         originale = json.loads(lotto.read_text(encoding="utf-8"))
@@ -85,7 +85,7 @@ class RipresaDeiLottiTest(unittest.TestCase):
         self.assertEqual(voce["risposta_sha256"], status.sha256(risposta))
 
     def test_un_lotto_non_validato_resta_dichiarato_fallito(self):
-        def agente(_s, _p, _w, _i, _t, output_path=None):
+        def agente(_s, _p, _w, _i, _t, output_path=None, **_altro):
             # la CLI parte e muore: nessun file prodotto
             return SimpleNamespace(returncode=1, stdout="", stderr="os error 3")
 
@@ -103,7 +103,7 @@ class RipresaDeiLottiTest(unittest.TestCase):
         confondono, un lotto mai tornato passa per riuscito: e' il difetto
         esatto che la ripresa deve non avere.
         """
-        def agente_in_timeout(_s, _p, workdir, _i, _t, output_path=None):
+        def agente_in_timeout(_s, _p, workdir, _i, _t, output_path=None, **_altro):
             # file presente ma vecchio: senza il timeout sembrerebbe una risposta
             output_path.write_text('{"pagine": []}', encoding="utf-8")
             return None
@@ -115,7 +115,7 @@ class RipresaDeiLottiTest(unittest.TestCase):
 
     def test_un_lotto_rifatto_bene_non_si_porta_dietro_l_errore_di_prima(self):
         """`valido` accanto a `errore` e' una voce che si contraddice da sola."""
-        def agente_rotto(_s, _p, _w, _i, _t, output_path=None):
+        def agente_rotto(_s, _p, _w, _i, _t, output_path=None, **_altro):
             return SimpleNamespace(returncode=1, stdout="", stderr="os error 3")
 
         self.esegui(agente_rotto)
@@ -217,7 +217,7 @@ class _AgenteQa:
         self.chiamate = []
         self.testo = testo
 
-    def __call__(self, _s, _p, workdir, _i, _t, output_path=None):
+    def __call__(self, _s, _p, workdir, _i, _t, output_path=None, **_altro):
         self.chiamate.append(output_path.name)
         lotto = workdir / output_path.name.replace(
             "correzioni.visuali.", "piano.visuale.")
@@ -300,7 +300,7 @@ class RipresaDeiLottiDelQaTest(unittest.TestCase):
         self.assertTrue(esito.complete)
 
     def test_un_lotto_di_qa_fallito_viene_rifatto(self):
-        def agente_rotto(_s, _p, _w, _i, _t, output_path=None):
+        def agente_rotto(_s, _p, _w, _i, _t, output_path=None, **_altro):
             output_path.write_text(
                 '{"set": {"inesistente": {"salta": true}}, "replace": {}}',
                 encoding="utf-8")

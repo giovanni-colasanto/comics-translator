@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -571,6 +572,25 @@ class Translator:
 LINE_H = 1.16
 
 
+_LARGHEZZE: dict = {}
+
+
+def larghezza(font, testo, corpo) -> float:
+    """`font.text_length` con i caratteri in cache.
+
+    `fit` prova lo stesso testo a decine di corpi: rimisurare ogni volta ogni
+    carattere era quasi tutto il tempo del disegno. MuPDF non applica il
+    kerning, quindi la larghezza e' la somma dei caratteri per il corpo.
+    """
+    note = _LARGHEZZE.setdefault(id(font), (font, {}))[1]
+    totale = 0.0
+    for c in testo:
+        if c not in note:
+            note[c] = font.text_length(c, 1000.0) / 1000.0
+        totale += note[c]
+    return totale * corpo
+
+
 def wrap(font: "fitz.Font", text: str, width: float, size: float) -> list[str]:
     """Manda a capo il testo dentro `width` misurando con le metriche reali."""
     lines: list[str] = []
@@ -579,7 +599,7 @@ def wrap(font: "fitz.Font", text: str, width: float, size: float) -> list[str]:
             lines.append(word)
             continue
         cand = "%s %s" % (lines[-1], word)
-        if font.text_length(cand, size) <= width:
+        if larghezza(font, cand, size) <= width:
             lines[-1] = cand
         else:
             lines.append(word)
@@ -587,9 +607,9 @@ def wrap(font: "fitz.Font", text: str, width: float, size: float) -> list[str]:
     # parole singole piu' larghe della colonna: spezzate a forza
     out: list[str] = []
     for ln in lines:
-        while font.text_length(ln, size) > width and len(ln) > 1:
+        while larghezza(font, ln, size) > width and len(ln) > 1:
             cut = len(ln)
-            while cut > 1 and font.text_length(ln[:cut], size) > width:
+            while cut > 1 and larghezza(font, ln[:cut], size) > width:
                 cut -= 1
             out.append(ln[:cut])
             ln = ln[cut:]
@@ -607,7 +627,7 @@ def fit(font, text, rect, start_size, min_size, grow):
     words = text.split() or [text]
     size = start_size * grow
     while size >= min_size:
-        if max(font.text_length(w, size) for w in words) <= rect.width:
+        if max(larghezza(font, w, size) for w in words) <= rect.width:
             lines = wrap(font, text, rect.width, size)
             if len(lines) * size * LINE_H <= rect.height + 0.6:
                 return size, lines
@@ -629,7 +649,7 @@ def draw_block(page: "fitz.Page", blk: Block, fonts: FontSet, min_size: float, g
             break
         x = rect.x0
         if blk.centered:
-            x += max(0.0, (rect.width - font.text_length(line, size)) / 2)
+            x += max(0.0, (rect.width - larghezza(font, line, size)) / 2)
         writer.append(fitz.Point(x, y), line, font=font, fontsize=size)
         written = True
 
@@ -762,6 +782,8 @@ def _render_document(doc, pages, per_page, image_jobs, fonts, image_fonts, args,
                     scrivi=fase == "scrivi",
                     centered=job.centered,
                     lobi=_lobi_da_scrivere(job),
+                    enfasi=getattr(job, "enfasi", None),
+                    toppa=getattr(job, "toppa", None),
                 )
                 if fase == "riempi" and not disegnato:
                     illeggibili.append(job)
@@ -941,6 +963,33 @@ def esegui_sblocco_automatico(plan, source_pdf=None, banda=True, dividi=True, ri
               % (len(sbloccati), len(bande), len(divisi), len(rifiutati),
                  len(forme), len(doppie)))
     return decisioni
+
+
+def esegui_rifinitura(plan, source_pdf, args=None):
+    """Forma e riquadro dei balloon letti dalla tavola (`disegno.rifinitura`).
+
+    Ripetibile: si richiama prima di ogni ridisegno, e tocca solo i blocchi
+    nuovi o quelli a cui il QA ha cambiato il testo.
+    """
+    if not getattr(args, "rifinitura", True) or source_pdf is None:
+        return []
+    from comics_translator.disegno import rifinitura
+    from comics_translator.disegno.operazioni import Officina
+
+    officina = Officina(plan, source_pdf)
+    try:
+        fatti = rifinitura.rifinisci(officina)
+        if fatti:
+            officina.sigilla(sorted({f["pagina"] for f in fatti}))
+            localization.enforce_localization(plan)
+    finally:
+        officina.chiudi()
+    if fatti:
+        modi = Counter(f["modo"] for f in fatti)
+        status.event("rifinitura", blocchi=fatti)
+        print("  rifinitura: %d balloon (%s)"
+              % (len(fatti), ", ".join("%s %d" % m for m in modi.most_common())))
+    return fatti
 
 
 def segnala_traduzioni_soppresse(plan):
@@ -1180,8 +1229,17 @@ def run_visual_qa(source_pdf, out_path, plan, pages, fonts, args):
         # tutta, e il QA e' l'altra meta' della spesa. `getattr` perche' chi
         # costruisce `args` a mano (test, chiamate piu' vecchie) non ce l'ha.
         riprendi=getattr(args, "riprendi_lotti", False),
+        scheda=getattr(args, "scheda_serie", None),
     )
     corrected, changes = result.plan, result.changes
+    difetti = getattr(result, "difetti", None)
+    if difetti:
+        # Cosa guardare per primo nella rilettura finale: le pagine che chi ha
+        # confrontato le tavole ha trovato brutte, con il blocco e il motivo.
+        status.scrivi_atomico(review_dir / "difetti.json", json.dumps(
+            difetti, ensure_ascii=False, indent=2))
+        print("QA visuale: %d difetti di resa segnalati -> %s"
+              % (len(difetti), review_dir / "difetti.json"))
     status.event("qa_corrections", changes=changes, validated_batches=result.validated_batches,
                  total_batches=result.total_batches)
     if not result.complete:
@@ -1202,6 +1260,8 @@ def run_visual_qa(source_pdf, out_path, plan, pages, fonts, args):
     raw_path = out_path.with_suffix(".pre-qa.pdf")
     shutil.copy2(out_path, raw_path)
     print("Output prima del QA conservato -> %s" % raw_path)
+    if esegui_rifinitura(corrected, source_pdf, args):
+        save_plan(corrected_path, corrected)
     render_plan(source_pdf, corrected, pages, fonts, args, out_path)
     return corrected
 
@@ -1215,6 +1275,7 @@ def esegui_riparazione(source_pdf, out_path, plan, pages, fonts, args, workdir):
     from comics_translator.verifica import riparazione
 
     def rendi(piano):
+        esegui_rifinitura(piano, source_pdf, args)
         render_plan(source_pdf, piano, pages, fonts, args, out_path)
 
     ai = args.riparazione_ai or args.review_ai
@@ -1324,6 +1385,12 @@ def main():
                      help="non disegna i blocchi protetti che il modello ha tradotto e "
                           "classificato come dialogo/didascalia, anche se l'area e' sicura")
     rev.set_defaults(sblocco_auto=True)
+    rev.add_argument("--no-rifinitura", dest="rifinitura", action="store_false",
+                     help="non rifa' forma e riquadro dei balloon dalla tavola originale")
+    rev.set_defaults(rifinitura=True)
+    rev.add_argument("--scheda-serie", dest="scheda_serie", type=Path, metavar="FILE",
+                     help="testo con personaggi, tu/voi e termini fissi della serie: va "
+                          "nel prompt della traduzione e del QA")
     rev.add_argument("--no-riparazione", dest="riparazione", action="store_false",
                      help="non esegue il ciclo di riparazione dell'inglese rimasto sul PDF "
                           "finito (default: attivo con --ai-review)")
@@ -1422,6 +1489,7 @@ def main():
             localization.enforce_localization(plan)
             if args.sblocco_auto:
                 esegui_sblocco_automatico(plan, source_pdf)
+            esegui_rifinitura(plan, source_pdf, args)
         pages = render_plan(source_pdf, plan, pages, fonts, args, out_path)
         plan = run_visual_qa(source_pdf, out_path, plan, pages, fonts, args)
         if args.ripara and args.riparazione:
@@ -1535,7 +1603,7 @@ def main():
             plan, doc, pages, workdir, args.source, args.target,
             ai=args.review_ai, model=args.review_model, timeout=args.review_timeout,
             batch=args.review_batch, riprendi=args.riprendi_lotti,
-            ritenta=args.ritenta_lotti,
+            ritenta=args.ritenta_lotti, scheda=args.scheda_serie,
         )
         plan, changed = ai_review.apply_review(plan, reviewed.plan)
         piano_sigillato = workdir / "piano.json"
@@ -1556,6 +1624,7 @@ def main():
         localization.enforce_localization(plan)
         if args.sblocco_auto:
             esegui_sblocco_automatico(plan, source_pdf)
+        esegui_rifinitura(plan, source_pdf, args)
         segnala_traduzioni_soppresse(plan)
         segnala_traduzioni_copiate(plan)
         segnala_dialogo_protetto(plan)
